@@ -24,10 +24,27 @@ jobs:
           mkdir -p sketch
           cp -r "$DIR" "sketch/$NAME"
 
-          # 自动开启 LittleFS 挂载失败时格式化
-          find "sketch/$NAME" -type f \( -name "*.ino" -o -name "*.h" -o -name "*.cpp" -o -name "*.c" \) \
-            -exec sed -i -E 's/LittleFS\.begin\([[:space:]]*false/LittleFS.begin(true/g; s/LittleFS\.begin\(\)/LittleFS.begin(true)/g' {} +
-          grep -rn "LittleFS.begin" "sketch/$NAME" || true
+          echo "===== LittleFS references before patch ====="
+          grep -rn -i "littlefs\|format_if_mount_failed" "sketch/$NAME" || true
+
+          # 1) 强制 LittleFS.begin(true)
+          find "sketch/$NAME" -type f \( -name "*.ino" -o -name "*.h" -o -name "*.hpp" -o -name "*.cpp" -o -name "*.c" \) \
+            -exec sed -i -E \
+            's/LittleFS\.begin\([[:space:]]*false/LittleFS.begin(true/g; s/LittleFS\.begin\([[:space:]]*\)/LittleFS.begin(true)/g' {} +
+
+          # 2) 强制 format_if_mount_failed = true
+          find "sketch/$NAME" -type f \( -name "*.ino" -o -name "*.h" -o -name "*.hpp" -o -name "*.cpp" -o -name "*.c" \) \
+            -exec sed -i -E \
+            's/format_if_mount_failed[[:space:]]*=[[:space:]]*false/format_if_mount_failed = true/g' {} +
+
+          # 3) 在 setup() 开头强制格式化 LittleFS 分区
+          if [ -f "sketch/$NAME/espie.ino" ]; then
+            sed -i '1i #include <LittleFS.h>' "sketch/$NAME/espie.ino"
+            perl -0777 -pi -e 's/(void\s+setup\s*\(\s*\)\s*\{)/$1\n  LittleFS.format();\n/' "sketch/$NAME/espie.ino"
+          fi
+
+          echo "===== LittleFS references after patch ====="
+          grep -rn -i "littlefs\|format_if_mount_failed" "sketch/$NAME" || true
           ls -la "sketch/$NAME"
 
       - name: Install Arduino CLI
