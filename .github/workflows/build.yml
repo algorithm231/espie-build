@@ -1,0 +1,73 @@
+name: Build ESPie for ESP32-C3
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clone ESPie from Codeberg
+        run: |
+          git clone --depth 1 https://codeberg.org/CalledCharlie/espie.git src_repo
+          ls -la src_repo
+          INO=$(find src_repo -name "*.ino" | head -n 1)
+          echo "Found INO: $INO"
+          if [ -z "$INO" ]; then
+            echo "No .ino found!"
+            exit 1
+          fi
+          DIR=$(dirname "$INO")
+          NAME=$(basename "$INO" .ino)
+          mkdir -p sketch
+          cp -r "$DIR" "sketch/$NAME"
+          ls -la "sketch/$NAME"
+
+      - name: Install Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 core 2.0.17
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@2.0.17
+
+      - name: Compile ESPie
+        run: |
+          SKETCH_DIR=$(find sketch -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32c3:PartitionScheme=huge_app \
+            --export-binaries \
+            --build-path ./build \
+            "$SKETCH_DIR"
+
+      - name: List outputs
+        run: find ./build -maxdepth 2 -type f
+
+      - name: Merge BIN
+        run: |
+          BOOT=$(find ./build -name "*.bootloader.bin" | head -n 1)
+          PART=$(find ./build -name "*.partitions.bin" | head -n 1)
+          APP=$(find ./build -name "*.ino.bin" ! -name "*bootloader*" ! -name "*partitions*" | head -n 1)
+          echo "BOOT=$BOOT"
+          echo "PART=$PART"
+          echo "APP=$APP"
+          python3 -m pip install esptool
+          esptool.py --chip esp32c3 merge_bin \
+            -o espie-merged.bin \
+            --flash_mode dio \
+            --flash_size 4MB \
+            0x0 "$BOOT" \
+            0x8000 "$PART" \
+            0x10000 "$APP"
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: espie-esp32c3-bin
+          path: |
+            espie-merged.bin
+            build/*.bin
