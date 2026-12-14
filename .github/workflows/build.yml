@@ -23,6 +23,11 @@ jobs:
           NAME=$(basename "$INO" .ino)
           mkdir -p sketch
           cp -r "$DIR" "sketch/$NAME"
+
+          # 自动开启 LittleFS 挂载失败时格式化
+          find "sketch/$NAME" -type f \( -name "*.ino" -o -name "*.h" -o -name "*.cpp" -o -name "*.c" \) \
+            -exec sed -i -E 's/LittleFS\.begin\([[:space:]]*false/LittleFS.begin(true/g; s/LittleFS\.begin\(\)/LittleFS.begin(true)/g' {} +
+          grep -rn "LittleFS.begin" "sketch/$NAME" || true
           ls -la "sketch/$NAME"
 
       - name: Install Arduino CLI
