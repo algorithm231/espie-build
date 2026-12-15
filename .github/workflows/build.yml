@@ -1,99 +1,77 @@
-name: Build ESPie for ESP32-C3
+name: Build NuttX for ESP32-C3 (USB Console)
 
 on:
-  push:
   workflow_dispatch:
+  push:
+    branches: [ main, master ]
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
 
     steps:
-      - name: Clone ESPie from Codeberg
+      - name: Install system dependencies
         run: |
-          git clone --depth 1 https://codeberg.org/CalledCharlie/espie.git src_repo
-          ls -la src_repo
-          INO=$(find src_repo -name "*.ino" | head -n 1)
-          echo "Found INO: $INO"
-          if [ -z "$INO" ]; then
-            echo "No .ino found!"
-            exit 1
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git curl wget tar xz-utils \
+            kconfig-frontends
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install esptool >= 4.8.1
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install "esptool>=4.8.1"
+          esptool version
+
+      - name: Download RISC-V toolchain
+        run: |
+          wget -q https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v13.2.0-2/xpack-riscv-none-elf-gcc-13.2.0-2-linux-x64.tar.gz
+          tar -xzf xpack-riscv-none-elf-gcc-13.2.0-2-linux-x64.tar.gz
+          echo "$PWD/xpack-riscv-none-elf-gcc-13.2.0-2/bin" >> $GITHUB_PATH
+
+      - name: Clone NuttX and Apps
+        run: |
+          git clone --depth 1 https://github.com/apache/nuttx.git nuttx
+          git clone --depth 1 https://github.com/apache/nuttx-apps.git apps
+
+      - name: Configure and Build ESP32-C3 NuttX
+        env:
+          ESP_HAL_3RDPARTY_URL: https://github.com/espressif/esp-hal-3rdparty.git
+        run: |
+          cd nuttx
+          make distclean || true
+
+          # 使用 usbnsh，适配原生 USB 串口控制台
+          if [ -d boards/risc-v/esp32c3/esp32c3-devkit/configs/usbnsh ]; then
+            ./tools/configure.sh esp32c3-devkit:usbnsh
+          else
+            ./tools/configure.sh esp32c3-devkit:nsh
           fi
-          DIR=$(dirname "$INO")
-          NAME=$(basename "$INO" .ino)
-          mkdir -p sketch
-          cp -r "$DIR" "sketch/$NAME"
 
-          echo "===== LittleFS references before patch ====="
-          grep -rn -i "littlefs\|format_if_mount_failed" "sketch/$NAME" || true
+          # 强制 DIO Flash 模式，增大启动栈，避免早期卡死
+          kconfig-tweak --disable CONFIG_ESPRESSIF_FLASH_MODE_QIO || true
+          kconfig-tweak --enable CONFIG_ESPRESSIF_FLASH_MODE_DIO || true
+          kconfig-tweak --set-val CONFIG_INIT_STACKSIZE 4096 || true
+          make olddefconfig || true
 
-          # 1) 强制 LittleFS.begin(true)
-          find "sketch/$NAME" -type f \( -name "*.ino" -o -name "*.h" -o -name "*.hpp" -o -name "*.cpp" -o -name "*.c" \) \
-            -exec sed -i -E \
-            's/LittleFS\.begin\([[:space:]]*false/LittleFS.begin(true/g; s/LittleFS\.begin\([[:space:]]*\)/LittleFS.begin(true)/g' {} +
+          make -j$(nproc)
 
-          # 2) 强制 format_if_mount_failed = true
-          find "sketch/$NAME" -type f \( -name "*.ino" -o -name "*.h" -o -name "*.hpp" -o -name "*.cpp" -o -name "*.c" \) \
-            -exec sed -i -E \
-            's/format_if_mount_failed[[:space:]]*=[[:space:]]*false/format_if_mount_failed = true/g' {} +
-
-          # 3) 在 setup() 开头强制格式化 LittleFS 分区
-          if [ -f "sketch/$NAME/espie.ino" ]; then
-            sed -i '1i #include <LittleFS.h>' "sketch/$NAME/espie.ino"
-            perl -0777 -pi -e 's/(void\s+setup\s*\(\s*\)\s*\{)/$1\n  LittleFS.format();\n/' "sketch/$NAME/espie.ino"
-          fi
-
-          echo "===== LittleFS references after patch ====="
-          grep -rn -i "littlefs\|format_if_mount_failed" "sketch/$NAME" || true
-          ls -la "sketch/$NAME"
-
-      - name: Install Arduino CLI
-        uses: arduino/setup-arduino-cli@v2
-
-      - name: Install ESP32 core 3.3.12
+      - name: Collect firmware artifacts
         run: |
-          arduino-cli config init
-          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-          arduino-cli core update-index
-          arduino-cli core install esp32:esp32@3.3.12
+          mkdir -p out
+          cp nuttx/nuttx.bin out/nuttx.bin 2>/dev/null || cp nuttx/nuttx/nuttx.bin out/nuttx.bin
+          cp nuttx/nuttx.hex out/nuttx.hex 2>/dev/null || true
+          cp nuttx/nuttx out/nuttx.elf 2>/dev/null || true
+          ls -la out
 
-      - name: Compile ESPie
-        run: |
-          SKETCH_DIR=$(find sketch -mindepth 1 -maxdepth 1 -type d | head -n 1)
-          arduino-cli compile \
-            --fqbn esp32:esp32:esp32c3:PartitionScheme=huge_app \
-            --export-binaries \
-            --build-path ./build \
-            "$SKETCH_DIR"
-
-      - name: List outputs
-        run: find ./build -maxdepth 2 -type f
-
-      - name: Merge BIN
-        run: |
-          BOOT=$(find ./build -name "*.bootloader.bin" | head -n 1)
-          PART=$(find ./build -name "*.partitions.bin" | head -n 1)
-          APP=$(find ./build -name "*.ino.bin" ! -name "*bootloader*" ! -name "*partitions*" | head -n 1)
-          echo "BOOT=$BOOT"
-          echo "PART=$PART"
-          echo "APP=$APP"
-          if [ -z "$BOOT" ] || [ -z "$PART" ] || [ -z "$APP" ]; then
-            echo "Missing bin files"
-            exit 1
-          fi
-          python3 -m pip install esptool
-          python3 -m esptool --chip esp32c3 merge_bin \
-            -o espie-merged.bin \
-            --flash_mode dio \
-            --flash_size 4MB \
-            0x0 "$BOOT" \
-            0x8000 "$PART" \
-            0x10000 "$APP"
-
-      - name: Upload firmware
+      - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: espie-esp32c3-bin
-          path: |
-            espie-merged.bin
-            build/*.bin
+          name: nuttx-esp32c3-usbnsh
+          path: out/*
+          retention-days: 7
